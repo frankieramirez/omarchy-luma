@@ -1,0 +1,76 @@
+[package]
+name = "omarchy-luma"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Frankie Ramirez <915310+frankieramirez@users.noreply.github.com>"]
+description = "Native Rust smart-light ambilight, audio-reactive, and Omarchy shell controller for Tuya/Smart Life lights"
+license = "MIT"
+repository = "https://github.com/frankieramirez/omarchy-luma"
+keywords = ["omarchy", "wayland", "ambilight", "tuya", "hyprland"]
+categories = ["command-line-utilities", "hardware-support", "multimedia"]
+
+[[bin]]
+name = "luma"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime & error handling
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization & CLI
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+
+# Tuya LAN protocol (v3.3/v3.4/v3.5) & Device Sharing crypto
+aes = "0.8"
+ecb = "0.1"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+md5 = "0.7"
+crc32fast = "1"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+# QR onboarding & cloud key fetch (zero OpenSSL dep)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+qrcode = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Audio DSP (Radix-2 FFT)
+rustfft = "6"
+
+# Native Wayland screencopy (wlr-screencopy-v1 + memfd SHM)
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+memmap2 = "0.9"
+rustix = { version = "0.38", features = ["fs"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"

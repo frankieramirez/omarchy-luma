@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Build, Test & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+
+  plugin-manifest:
+    name: Validate Omarchy Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify manifest.json contract & no symlinks
+        run: |
+          jq -e '.schemaVersion == 1 and .id == "io.github.frankieramirez.luma" and (.kinds | index("bar-widget") != null) and (.entryPoints.barWidget | length > 0)' manifest.json
+          test -f "$(jq -r '.entryPoints.barWidget' manifest.json)"
+          test -z "$(find . -name .git -prune -o -type l -print -quit)"
