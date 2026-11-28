@@ -209,9 +209,9 @@ impl AudioMonitorStream {
             .read_exact(&mut self.raw_buf)
             .await
             .context("audio monitor stream ended")?;
-        for (i, chunk) in self.raw_buf.chunks_exact(2).enumerate() {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-            self.samples[i] = f32::from(s) / 32_768.0;
+        let (frames, _) = self.raw_buf.as_chunks::<2>();
+        for (sample, &bytes) in self.samples.iter_mut().zip(frames) {
+            *sample = f32::from(i16::from_le_bytes(bytes)) / 32_768.0;
         }
         Ok(&self.samples)
     }
