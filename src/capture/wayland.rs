@@ -4,13 +4,17 @@
 //! without spawning subprocesses, then stride-samples a compact 48x27 RGB grid directly
 //! from the mapped shared-memory buffer.
 
+use rustix::event::{PollFd, PollFlags, poll};
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use memmap2::Mmap;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
-use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -22,6 +26,7 @@ const SAMPLE_W: u32 = 48;
 const SAMPLE_H: u32 = 27;
 
 struct OutputEntry {
+    global: u32,
     output: wl_output::WlOutput,
     name: Option<String>,
 }
@@ -50,6 +55,7 @@ struct FrameState {
 }
 
 struct WaylandState {
+    synced: bool,
     shm: Option<wl_shm::WlShm>,
     screencopy: Option<ZwlrScreencopyManagerV1>,
     outputs: Vec<OutputEntry>,
@@ -65,6 +71,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            state.outputs.retain(|o| o.global != name);
+        }
         if let wl_registry::Event::Global {
             name,
             interface,
@@ -85,10 +94,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     ));
                 }
                 "wl_output" => {
-                    let idx = state.outputs.len();
+                    let idx = name as usize;
                     let out =
                         registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, idx);
                     state.outputs.push(OutputEntry {
+                        global: name,
                         output: out,
                         name: None,
                     });
@@ -145,7 +155,7 @@ impl Dispatch<wl_output::WlOutput, usize> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Name { name } = event
-            && let Some(entry) = state.outputs.get_mut(*idx)
+            && let Some(entry) = state.outputs.iter_mut().find(|o| o.global as usize == *idx)
         {
             entry.name = Some(name);
         }
@@ -188,7 +198,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for WaylandState {
                         | wl_shm::Format::Xbgr8888
                         | wl_shm::Format::Abgr8888
                 );
-                if state.frame.format.is_none() || is_preferred {
+                if is_preferred {
                     state.frame.format = Some(fmt);
                     state.frame.width = width;
                     state.frame.height = height;
@@ -214,6 +224,59 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for WaylandState {
     }
 }
 
+impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.synced = true;
+    }
+}
+
+fn dispatch_until(
+    queue: &mut EventQueue<WaylandState>,
+    state: &mut WaylandState,
+    done: impl Fn(&WaylandState) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        queue.dispatch_pending(state)?;
+        if done(state) {
+            return Ok(());
+        }
+        queue.flush()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "Wayland capture timed out");
+        if let Some(guard) = queue.prepare_read() {
+            let fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            if poll(&mut fds, remaining.as_millis() as i32)? > 0 {
+                guard.read()?;
+            }
+        }
+    }
+}
+
+// Interleave matching sample positions so Top and Center select the same
+// relative region on every monitor, including differently sized monitors.
+fn combine_outputs(frames: &[RgbGrid]) -> RgbGrid {
+    let mut pixels = Vec::with_capacity(frames.len() * frames[0].pixels.len());
+    for i in (0..frames[0].pixels.len()).step_by(3) {
+        for grid in frames {
+            pixels.extend_from_slice(&grid.pixels[i..i + 3]);
+        }
+    }
+    RgbGrid {
+        width: SAMPLE_W * frames.len() as u32,
+        height: SAMPLE_H,
+        pixels,
+    }
+}
+
 pub struct WaylandCapturer {
     _conn: Connection,
     queue: EventQueue<WaylandState>,
@@ -230,6 +293,7 @@ impl WaylandCapturer {
         let _registry = display.get_registry(&qh, ());
 
         let mut state = WaylandState {
+            synced: false,
             shm: None,
             screencopy: None,
             outputs: Vec::new(),
@@ -237,8 +301,11 @@ impl WaylandCapturer {
         };
 
         // First roundtrip binds globals; second receives wl_output.name events.
-        queue.roundtrip(&mut state)?;
-        queue.roundtrip(&mut state)?;
+        for _ in 0..2 {
+            state.synced = false;
+            display.sync(&qh, ());
+            dispatch_until(&mut queue, &mut state, |s| s.synced)?;
+        }
 
         if state.shm.is_none() {
             return Err(anyhow!("Wayland compositor does not expose wl_shm"));
@@ -261,19 +328,29 @@ impl WaylandCapturer {
     }
 
     pub fn capture(&mut self, output_name: Option<&str>) -> Result<RgbGrid> {
-        let output = match output_name {
-            Some(target) => self
-                .state
-                .outputs
-                .iter()
-                .find(|o| o.name.as_deref() == Some(target))
-                .or_else(|| self.state.outputs.first()),
-            None => self.state.outputs.first(),
+        self.queue.dispatch_pending(&mut self.state)?;
+        let outputs: Vec<_> = self
+            .state
+            .outputs
+            .iter()
+            .filter(|o| output_name.is_none() || o.name.as_deref() == output_name)
+            .map(|o| o.output.clone())
+            .collect();
+        let (first, rest) = outputs
+            .split_first()
+            .ok_or_else(|| anyhow!("Requested Wayland output is unavailable"))?;
+        let first = self.capture_output(first)?;
+        if rest.is_empty() {
+            return Ok(first);
         }
-        .ok_or_else(|| anyhow!("no Wayland output available"))?
-        .output
-        .clone();
+        let mut frames = vec![first];
+        for output in rest {
+            frames.push(self.capture_output(output)?);
+        }
+        Ok(combine_outputs(&frames))
+    }
 
+    fn capture_output(&mut self, output: &wl_output::WlOutput) -> Result<RgbGrid> {
         let mgr = self
             .state
             .screencopy
@@ -289,10 +366,18 @@ impl WaylandCapturer {
 
         let qh = self.queue.handle();
         self.state.frame = FrameState::default();
-        let frame = mgr.capture_output(0, &output, &qh, ());
+        let frame = mgr.capture_output(0, output, &qh, ());
 
         // Wait for buffer requirements (Buffer + BufferDone in v3, or Buffer in v1/v2)
-        self.queue.roundtrip(&mut self.state)?;
+        let needs_done = mgr.version() >= 3;
+        dispatch_until(&mut self.queue, &mut self.state, |s| {
+            s.frame.failed
+                || if needs_done {
+                    s.frame.buffer_done
+                } else {
+                    s.frame.format.is_some()
+                }
+        })?;
         if self.state.frame.failed {
             frame.destroy();
             return Err(anyhow!("screencopy frame failed before copy"));
@@ -345,9 +430,9 @@ impl WaylandCapturer {
         let cache = self.shm_cache.as_ref().expect("SHM cache initialized");
         frame.copy(&cache.buffer);
 
-        while !self.state.frame.ready && !self.state.frame.failed {
-            self.queue.blocking_dispatch(&mut self.state)?;
-        }
+        dispatch_until(&mut self.queue, &mut self.state, |s| {
+            s.frame.ready || s.frame.failed
+        })?;
         frame.destroy();
 
         if self.state.frame.failed {
@@ -403,5 +488,32 @@ fn sample_shm_to_grid(
         width: SAMPLE_W,
         height: SAMPLE_H,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_grid_preserves_each_monitors_relative_sample_positions() {
+        let grid = |monitor| RgbGrid {
+            width: SAMPLE_W,
+            height: SAMPLE_H,
+            pixels: (0..SAMPLE_H)
+                .flat_map(|y| (0..SAMPLE_W).flat_map(move |x| [monitor, x as u8, y as u8]))
+                .collect(),
+        };
+        let combined = combine_outputs(&[grid(1), grid(2)]);
+        assert_eq!((combined.width, combined.height), (SAMPLE_W * 2, SAMPLE_H));
+        for y in 0..SAMPLE_H {
+            for x in 0..SAMPLE_W {
+                let i = ((y * SAMPLE_W + x) * 6) as usize;
+                assert_eq!(
+                    combined.pixels[i..i + 6],
+                    [1, x as u8, y as u8, 2, x as u8, y as u8]
+                );
+            }
+        }
     }
 }

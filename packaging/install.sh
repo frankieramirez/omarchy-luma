@@ -18,7 +18,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "Building luma release binary..."
-cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml"
+cargo build --locked --release --manifest-path "${REPO_ROOT}/Cargo.toml"
 
 mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 install -Dm755 "${REPO_ROOT}/target/release/luma" "${BIN_DIR}/luma"

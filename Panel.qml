@@ -18,8 +18,17 @@ Panel {
 
   readonly property string statePath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/luma-state.json"
 
+  property bool powerPending: false
+  property string inputError: ""
+  property string commandError: ""
+  property var scenes: []
+  property bool movieSettings: false
+  property bool sceneEditor: false
+  property var commandQueue: []
+  property bool dispatching: false
   property bool configured: false
   property bool showSetup: false
+  property bool serviceUnavailable: false
   property bool binaryMissing: false
   property string deviceName: "Luma"
   property string activeDeviceId: ""
@@ -55,7 +64,8 @@ Panel {
   property var pendingArgs: null
 
   readonly property bool hasDeskLight: profile !== "rgb_strip"
-  readonly property bool inSetupView: showSetup || !configured
+  readonly property bool pairingActive: ["starting","waiting_scan","discovering","choose_device","verifying"].indexOf(setupState) >= 0
+  readonly property bool inSetupView: showSetup || !configured || pairingActive
 
   readonly property color accentGlow: {
     if (!power) return Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.8)
@@ -89,8 +99,10 @@ Panel {
   ]
 
   readonly property string statusSubtitle: {
+    if (serviceUnavailable) return strings.t("status.serviceUnavailable")
     if (!configured) return strings.t("status.unconfigured")
     if (!connected && errorMsg !== "") return strings.t("status.disconnected")
+    if (powerPending) return strings.t("status.applying")
     if (!power) return strings.t("status.off")
     var parts = []
     if (hasDeskLight && deskOn) parts.push(strings.t("status.desk") + " " + Math.round(deskBrightness) + "%")
@@ -111,16 +123,18 @@ Panel {
     if (!raw || raw.trim() === "") return
     try {
       var st = JSON.parse(raw)
-      root.binaryMissing = false
       if (st.configured !== undefined) root.configured = !!st.configured
       if (st.name !== undefined) root.deviceName = sanitizeText(st.name, 48)
       if (st.active_device_id !== undefined) root.activeDeviceId = sanitizeText(st.active_device_id, 64)
       if (st.profile !== undefined) root.profile = sanitizeText(st.profile, 32)
-      if (Array.isArray(st.devices)) root.devices = st.devices.slice(0, 16)
+      if (Array.isArray(st.devices) && JSON.stringify(root.devices) !== JSON.stringify(st.devices)) root.devices = st.devices
       if (st.desk_on !== undefined) root.deskOn = !!st.desk_on
       if (st.desk_brightness !== undefined) root.deskBrightness = Number(st.desk_brightness)
       if (st.desk_temp !== undefined) root.deskTemp = Number(st.desk_temp)
       if (st.back_on !== undefined) root.backOn = !!st.back_on
+      root.powerPending = !!st.power_pending
+      root.inputError = sanitizeText(st.input_error, 240)
+      if (Array.isArray(st.scenes) && JSON.stringify(root.scenes) !== JSON.stringify(st.scenes)) root.scenes = st.scenes
       if (st.power !== undefined) root.power = !!st.power
       else root.power = root.deskOn || root.backOn
       if (st.mode !== undefined) root.mode = sanitizeText(st.mode, 24)
@@ -129,7 +143,7 @@ Panel {
       if (st.brightness !== undefined) root.brightness = Number(st.brightness)
       if (st.monitor !== undefined) root.monitor = sanitizeText(st.monitor, 32)
       if (st.active_monitor !== undefined) root.activeMonitor = sanitizeText(st.active_monitor, 32)
-      if (Array.isArray(st.monitors)) root.monitors = st.monitors.slice(0, 8)
+      if (Array.isArray(st.monitors) && JSON.stringify(root.monitors) !== JSON.stringify(st.monitors)) root.monitors = st.monitors
       if (st.region !== undefined) root.region = sanitizeText(st.region, 16)
       if (st.smoothing !== undefined) root.smoothing = Number(st.smoothing)
       if (st.movie_sat !== undefined) root.movieSat = Number(st.movie_sat)
@@ -150,12 +164,32 @@ Panel {
         if (nextQr !== root.qrPath && nextQr !== "") root.qrRev++
         root.qrPath = nextQr
       }
-      if (Array.isArray(st.pending_devices)) root.pendingDevices = st.pending_devices.slice(0, 8)
+      if (Array.isArray(st.pending_devices) && JSON.stringify(root.pendingDevices) !== JSON.stringify(st.pending_devices))
+        root.pendingDevices = st.pending_devices
     } catch (e) {}
   }
 
   function runCli(args) {
-    Quickshell.execDetached(["luma"].concat(args))
+    // A released slider or subsequent button supersedes its unsent drag preview.
+    root.pendingArgs = null
+    root.enqueue(args, false)
+  }
+
+  function enqueue(args, preview) {
+    var queue = commandQueue.slice()
+    if (preview && queue.length && queue[queue.length - 1].preview) queue.pop()
+    queue.push({args: args, preview: preview})
+    commandQueue = queue
+    dispatchNext()
+  }
+
+  function dispatchNext() {
+    if (dispatching || !commandQueue.length) return
+    var next = commandQueue[0]
+    commandQueue = commandQueue.slice(1)
+    dispatching = true
+    commandProc.command = ["luma"].concat(next.args)
+    commandProc.running = true
   }
 
   function runCliThrottled(args) {
@@ -170,7 +204,7 @@ Panel {
     if (root.pendingArgs !== null) {
       var a = root.pendingArgs
       root.pendingArgs = null
-      runCli(a)
+      enqueue(a, true)
     }
   }
 
@@ -180,7 +214,6 @@ Panel {
 
   function togglePower() {
     if (!root.configured) return
-    root.power = !root.power
     runCli(["toggle"])
   }
 
@@ -231,6 +264,17 @@ Panel {
   }
 
   Process {
+    id: commandProc
+    stderr: StdioCollector { id: commandStderr; waitForEnd: true }
+    onExited: function(code) {
+      root.commandError = code === 0 ? "" : (root.sanitizeText(commandStderr.text, 220) || strings.t("status.commandFailed"))
+      root.dispatching = false
+      if (code !== 0) root.refreshStatus()
+      Qt.callLater(root.dispatchNext)
+    }
+  }
+
+  Process {
     id: statusProc
     command: ["luma", "--json", "status"]
     stdout: StdioCollector {
@@ -238,7 +282,8 @@ Panel {
       onStreamFinished: root.applyStateJson(text)
     }
     onExited: function(code) {
-      if (code === 127) root.binaryMissing = true
+      root.binaryMissing = code === 127
+      root.serviceUnavailable = code !== 0 && !root.binaryMissing
     }
   }
 
@@ -302,12 +347,29 @@ Panel {
     contentWidth: panel.fittedContentWidth(Style.space(388))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(640))
 
-    content: PanelKeyCatcher {
+    content: FocusScope {
       id: keyCatcher
       anchors.fill: parent
       implicitHeight: mainCol.implicitHeight
-      onCloseRequested: root.close()
-      onTabRequested: function(direction) { root.switchPanel(direction) }
+      Keys.onEscapePressed: root.close()
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Tab && (event.modifiers & Qt.ControlModifier)) {
+          root.switchPanel((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
+          event.accepted = true
+        }
+      }
+      Connections {
+        target: keyCatcher.Window.window
+        function onActiveFocusItemChanged() {
+          var item = keyCatcher.Window.window.activeFocusItem
+          if (!item || !item.activeFocusOnTab) return
+          var y = item.mapToItem(mainCol, 0, 0).y
+          var flick = scrollArea.contentItem
+          if (y < flick.contentY) flick.contentY = Math.max(0, y)
+          else if (y + item.height > flick.contentY + flick.height)
+            flick.contentY = Math.max(0, y + item.height - flick.height)
+        }
+      }
 
       QQC.ScrollView {
         id: scrollArea
@@ -363,7 +425,8 @@ Panel {
               Row {
                 spacing: Style.space(6)
 
-                Button {
+                ActionButton {
+                  Accessible.name: root.inSetupView ? strings.t("action.back") : strings.t("action.setup")
                   iconText: root.inSetupView ? "󰁍" : "󰒓"
                   iconSize: Style.font.body
                   foreground: root.bar.foreground
@@ -372,11 +435,15 @@ Panel {
                   verticalPadding: Style.space(5)
                   bordered: true
                   visible: root.configured
-                  onClicked: root.showSetup = !root.showSetup
+                  onClicked: {
+                    if (root.pairingActive) root.runCli(["qr-cancel"])
+                    root.showSetup = !root.inSetupView
+                  }
                 }
 
-                ToggleSwitch {
+                PowerSwitch {
                   visible: root.configured && !root.inSetupView
+                  Accessible.name: strings.t("label.masterPower")
                   checked: root.power
                   foreground: root.bar.foreground
                   accent: Commons.Color.accent
@@ -385,6 +452,13 @@ Panel {
                 }
               }
             }
+          }
+
+          SmallLabel {
+            visible: root.commandError !== ""
+            text: root.commandError
+            wrapMode: Text.WordWrap
+            width: parent.width
           }
 
           // ---------- Missing Binary Notice ----------
@@ -401,29 +475,29 @@ Panel {
 
           // ---------- Disconnected Banner ----------
           Row {
-            visible: root.configured && !root.inSetupView && !root.connected && root.errorMsg !== ""
+            visible: root.serviceUnavailable || (root.configured && !root.inSetupView && !root.connected && root.errorMsg !== "")
             width: parent.width
             spacing: Style.space(8)
 
             Text {
               textFormat: Text.PlainText
-              text: root.errorMsg
+              text: root.serviceUnavailable ? strings.t("hint.startService") : root.errorMsg
               color: Commons.Color.accent
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.bodySmall
-              elide: Text.ElideRight
+              wrapMode: Text.Wrap
               width: parent.width - reconnectBtn.implicitWidth - parent.spacing
               anchors.verticalCenter: parent.verticalCenter
             }
 
-            Button {
+            ActionButton {
               id: reconnectBtn
-              text: strings.t("action.reconnect")
+              text: root.serviceUnavailable ? strings.t("action.retry") : strings.t("action.reconnect")
               fontSize: Style.font.bodySmall
               foreground: root.bar.foreground
               fontFamily: root.bar.fontFamily
               bordered: true
-              onClicked: root.runCli(["reconnect"])
+              onClicked: root.serviceUnavailable ? root.refreshStatus() : root.runCli(["reconnect"])
             }
           }
 
@@ -442,6 +516,7 @@ Panel {
             }
 
             SmallLabel {
+              visible: !deviceChooser.visible
               text: strings.t("label.userCode")
               wrapMode: Text.WordWrap
               width: parent.width
@@ -451,23 +526,28 @@ Panel {
               width: parent.width
               spacing: Style.space(6)
 
+              visible: !deviceChooser.visible
               TextField {
                 id: userCodeInput
+                Accessible.name: strings.t("label.userCode")
+                onAccepted: if (qrBtn.enabled) qrBtn.clicked()
                 width: parent.width - qrBtn.implicitWidth - parent.spacing
                 placeholderText: "e.g. BbBivptaA3"
                 foreground: root.bar.foreground
                 font.family: root.bar.fontFamily
               }
 
-              Button {
+              ActionButton {
                 id: qrBtn
-                text: root.setupState === "waiting_scan" ? strings.t("action.cancel") : strings.t("action.generateQr")
+                readonly property bool canceling: ["starting","waiting_scan","discovering"].indexOf(root.setupState) >= 0
+                text: canceling ? strings.t("action.cancel") : strings.t("action.generateQr")
+                enabled: canceling || (!root.pairingActive && userCodeInput.text.trim().length > 0)
                 fontSize: Style.font.caption
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
                 bordered: true
                 onClicked: {
-                  if (root.setupState === "waiting_scan") {
+                  if (qrBtn.canceling) {
                     root.runCli(["qr-cancel"])
                   } else if (userCodeInput.text.trim() !== "") {
                     root.runCli(["qr-start", userCodeInput.text.trim()])
@@ -507,60 +587,94 @@ Panel {
               }
             }
 
-            // Manual LAN IP entry if UDP discovery didn't see the device
             Column {
-              visible: root.setupState === "needs_ip" && root.pendingDevices.length > 0
+              id: deviceChooser
+              visible: root.pendingDevices.length > 0 && ["choose_device","verifying"].indexOf(root.setupState) >= 0
               width: parent.width
               spacing: Style.space(6)
+              property string selectedId: ""
+              property string profileChoice: "dual-light-bar"
+              readonly property var selected: root.pendingDevices.find(d => d.id === selectedId) || null
+              onSelectedChanged: {
+                ipInput.text = selected ? selected.suggested_ip : ""
+                profileChoice = "dual-light-bar"
+              }
 
-              Repeater {
-                model: root.pendingDevices
-                Column {
-                  required property var modelData
-                  width: parent.width
-                  spacing: Style.space(4)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.sanitizeText(modelData.name, 48) + " (" + root.sanitizeText(modelData.id, 32) + ")"
-                    color: root.bar.foreground
-                    font.family: root.bar.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    font.bold: true
+              Flow {
+                width: parent.width
+                spacing: Style.space(4)
+                Repeater {
+                  model: root.pendingDevices
+                  ActionButton {
+                    required property var modelData
+                    text: root.sanitizeText(modelData.name, 40)
+                    Accessible.description: root.sanitizeText(modelData.id, 64)
+                    active: deviceChooser.selectedId === modelData.id
+                    enabled: root.setupState !== "verifying"
+                    onClicked: deviceChooser.selectedId = modelData.id
                   }
-
-                  Row {
-                    width: parent.width
-                    spacing: Style.space(6)
-
-                    TextField {
-                      id: ipInput
-                      width: parent.width - saveDevBtn.implicitWidth - parent.spacing
-                      placeholderText: strings.t("label.lanIp")
-                      foreground: root.bar.foreground
-                      font.family: root.bar.fontFamily
-                    }
-
-                    Button {
-                      id: saveDevBtn
-                      text: strings.t("action.saveConnect")
-                      fontSize: Style.font.caption
-                      foreground: root.bar.foreground
-                      fontFamily: root.bar.fontFamily
-                      bordered: true
-                      onClicked: {
-                        if (ipInput.text.trim() !== "") {
-                          root.runCli([
-                            "add-device",
-                            "--id", String(modelData.id),
-                            "--name", String(modelData.name),
-                            "--ip", ipInput.text.trim(),
-                            "--local-key", String(modelData.local_key)
-                          ])
-                        }
-                      }
-                    }
+                }
+              }
+              SmallLabel {
+                visible: !!deviceChooser.selected
+                text: deviceChooser.selected ? strings.t("label.deviceId").arg(root.sanitizeText(deviceChooser.selected.id, 64)) : ""
+                width: parent.width
+                elide: Text.ElideMiddle
+              }
+              SmallLabel {
+                visible: !!deviceChooser.selected
+                text: strings.t("label.lightType")
+              }
+              Flow {
+                visible: !!deviceChooser.selected
+                enabled: root.setupState !== "verifying"
+                spacing: Style.space(4)
+                width: parent.width
+                Repeater {
+                  model: ["dual-light-bar","rgbcw-bulb","rgb-strip"]
+                  ActionButton {
+                    required property string modelData
+                    text: strings.t("profile." + modelData)
+                    active: modelData === deviceChooser.profileChoice
+                    onClicked: deviceChooser.profileChoice = modelData
                   }
+                }
+              }
+              SmallLabel {
+                visible: !!deviceChooser.selected
+                text: strings.t("label.address")
+              }
+              TextField {
+                id: ipInput
+                readonly property bool validAddress: {
+                  var octets = text.trim().split(".")
+                  return octets.length === 4 && octets.every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)
+                }
+                visible: !!deviceChooser.selected
+                enabled: root.setupState !== "verifying"
+                width: parent.width
+                placeholderText: strings.t("label.lanIp")
+                Accessible.name: strings.t("label.address")
+                onAccepted: if (saveDevBtn.enabled) saveDevBtn.clicked()
+              }
+              SmallLabel {
+                visible: !!deviceChooser.selected && ipInput.text.trim().length > 0 && !ipInput.validAddress
+                text: strings.t("hint.invalidAddress")
+                width: parent.width
+                wrapMode: Text.WordWrap
+              }
+              Row {
+                spacing: Style.space(6)
+                ActionButton {
+                  id: saveDevBtn
+                  visible: !!deviceChooser.selected
+                  enabled: root.setupState === "choose_device" && ipInput.validAddress
+                  text: strings.t("action.saveConnect")
+                  onClicked: root.runCli(["pair-device", deviceChooser.selectedId, "--ip", ipInput.text.trim(), "--profile", deviceChooser.profileChoice])
+                }
+                ActionButton {
+                  text: root.configured ? strings.t("action.finish") : strings.t("action.cancel")
+                  onClicked: { root.runCli(["qr-cancel"]); root.showSetup = false }
                 }
               }
             }
@@ -590,7 +704,7 @@ Panel {
 
                 Repeater {
                   model: root.devices
-                  Button {
+                  ActionButton {
                     required property var modelData
                     text: root.sanitizeText(modelData.name, 24)
                     fontSize: Style.font.caption
@@ -604,6 +718,51 @@ Panel {
               }
 
               PanelSeparator { foreground: root.bar.foreground }
+            }
+
+            Flow {
+              width: parent.width
+              spacing: Style.space(5)
+              Repeater {
+                model: root.scenes
+                ActionButton {
+                  required property string modelData
+                  text: modelData
+                  Accessible.name: strings.t("action.applyScene").arg(modelData)
+                  onClicked: root.runCli(["apply-scene", "--", modelData])
+                }
+              }
+              ActionButton {
+                text: strings.t("action.saveScene")
+                active: root.sceneEditor
+                onClicked: {
+                  root.sceneEditor = !root.sceneEditor
+                  if (root.sceneEditor) sceneName.forceActiveFocus()
+                }
+              }
+            }
+            Row {
+              visible: root.sceneEditor
+              width: parent.width
+              spacing: Style.space(6)
+              TextField {
+                id: sceneName
+                width: parent.width - saveScene.implicitWidth - parent.spacing
+                placeholderText: strings.t("label.sceneName")
+                Accessible.name: placeholderText
+                maximumLength: 40
+                onAccepted: if (saveScene.enabled) saveScene.clicked()
+              }
+              ActionButton {
+                id: saveScene
+                enabled: sceneName.text.trim().length > 0
+                text: root.scenes.indexOf(sceneName.text.trim()) >= 0 ? strings.t("action.update") : strings.t("action.save")
+                onClicked: {
+                  root.runCli(["save-scene", "--", sceneName.text.trim()])
+                  sceneName.text = ""
+                  root.sceneEditor = false
+                }
+              }
             }
 
             // ---------- DESK LIGHT ----------
@@ -639,8 +798,9 @@ Panel {
                   }
                 }
 
-                ToggleSwitch {
+                PowerSwitch {
                   id: deskSwitch
+                  Accessible.name: strings.t("section.desk")
                   checked: root.deskOn
                   trackHeight: Style.space(20)
                   foreground: root.bar.foreground
@@ -731,8 +891,9 @@ Panel {
                   }
                 }
 
-                ToggleSwitch {
+                PowerSwitch {
                   id: backSwitch
+                  Accessible.name: strings.t("section.backlight")
                   checked: root.backOn
                   trackHeight: Style.space(20)
                   foreground: root.bar.foreground
@@ -752,7 +913,7 @@ Panel {
 
                 Repeater {
                   model: root.primaryModes
-                  Button {
+                  ActionButton {
                     required property var modelData
                     width: primaryRow.cellWidth
                     iconText: modelData.icon
@@ -779,7 +940,7 @@ Panel {
 
                 Repeater {
                   model: root.effectModes
-                  Button {
+                  ActionButton {
                     required property var modelData
                     width: effectRow.cellWidth
                     iconText: modelData.icon
@@ -797,6 +958,22 @@ Panel {
                 }
               }
 
+              Row {
+                visible: root.inputError !== "" && root.backOn
+                width: parent.width
+                spacing: Style.space(6)
+                SmallLabel {
+                  width: parent.width - retryInput.implicitWidth - parent.spacing
+                  text: root.inputError
+                  wrapMode: Text.Wrap
+                }
+                ActionButton {
+                  id: retryInput
+                  text: strings.t("action.retry")
+                  onClicked: root.runCli(["retry-input"])
+                }
+              }
+
               // --- COLOR PICKER ---
               Column {
                 visible: root.backOn && root.mode === "color"
@@ -805,6 +982,17 @@ Panel {
 
                 Item {
                   width: parent.width
+                  id: hueControl
+                  activeFocusOnTab: true
+                  Accessible.role: Accessible.Slider
+                  Accessible.name: strings.t("label.hue")
+                  Accessible.description: Math.round(root.hue) + "°"
+                  function adjust(step) { root.setHueSat((root.hue + step + 360) % 360, root.saturation) }
+                  Keys.onLeftPressed: adjust(-5)
+                  Keys.onRightPressed: adjust(5)
+                  Accessible.onIncreaseAction: adjust(5)
+                  Accessible.onDecreaseAction: adjust(-5)
+                  FocusOutline { shown: hueControl.activeFocus }
                   implicitHeight: Style.space(28)
 
                   Rectangle {
@@ -875,6 +1063,16 @@ Panel {
                     model: root.swatches
                     Rectangle {
                       required property var modelData
+                      id: swatch
+                      activeFocusOnTab: true
+                      Accessible.role: Accessible.Button
+                      Accessible.name: modelData.name
+                      function pick() { root.setHueSat(modelData.h, modelData.s) }
+                      Accessible.onPressAction: pick()
+                      Keys.onSpacePressed: pick()
+                      Keys.onReturnPressed: pick()
+                      Keys.onEnterPressed: pick()
+                      FocusOutline { shown: swatch.activeFocus }
                       width: swatchGrid.cellWidth
                       height: Style.space(24)
                       radius: Style.cornerRadius
@@ -941,80 +1139,6 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                Column {
-                  width: parent.width
-                  spacing: Style.space(4)
-
-                  SmallLabel { text: strings.t("label.monitor") }
-
-                  Row {
-                    id: monRow
-                    width: parent.width
-                    spacing: Style.space(6)
-                    readonly property var monOptions: ["focused"].concat(root.monitors).concat(["all"])
-                    readonly property real cellWidth: (width - spacing * Math.max(0, monOptions.length - 1)) / Math.max(1, monOptions.length)
-
-                    Repeater {
-                      model: monRow.monOptions
-                      Button {
-                        required property string modelData
-                        width: monRow.cellWidth
-                        text: modelData === "focused" ? strings.t("monitor.focused") : (modelData === "all" ? strings.t("monitor.all") : modelData)
-                        fontSize: Style.font.caption
-                        foreground: root.bar.foreground
-                        fontFamily: root.bar.fontFamily
-                        horizontalPadding: Style.space(4)
-                        verticalPadding: Style.space(6)
-                        bordered: true
-                        active: root.monitor === modelData
-                        onClicked: {
-                          root.monitor = modelData
-                          root.runCli(["set", "monitor", modelData])
-                        }
-                      }
-                    }
-                  }
-                }
-
-                Column {
-                  width: parent.width
-                  spacing: Style.space(4)
-
-                  SmallLabel { text: strings.t("label.region") }
-
-                  Row {
-                    id: regRow
-                    width: parent.width
-                    spacing: Style.space(6)
-                    readonly property var regions: [
-                      { id: "full",   key: "region.full"   },
-                      { id: "top",    key: "region.top"    },
-                      { id: "center", key: "region.center" }
-                    ]
-                    readonly property real cellWidth: (width - spacing * 2) / 3
-
-                    Repeater {
-                      model: regRow.regions
-                      Button {
-                        required property var modelData
-                        width: regRow.cellWidth
-                        text: strings.t(modelData.key)
-                        fontSize: Style.font.caption
-                        foreground: root.bar.foreground
-                        fontFamily: root.bar.fontFamily
-                        horizontalPadding: Style.space(6)
-                        verticalPadding: Style.space(6)
-                        bordered: true
-                        active: root.region === modelData.id
-                        onClicked: {
-                          root.region = modelData.id
-                          root.runCli(["set", "region", modelData.id])
-                        }
-                      }
-                    }
-                  }
-                }
-
                 SliderRow {
                   label: strings.t("label.maxBrightness")
                   valueText: Math.round(root.brightness) + "%"
@@ -1027,26 +1151,112 @@ Panel {
                   onReleased: function(v) { root.brightness = v; root.runCli(["set", "brightness", String(Math.round(v))]) }
                 }
 
-                SliderRow {
-                  label: strings.t("label.smoothing")
-                  valueText: Math.round(root.smoothing * 100) + "%"
-                  value: root.smoothing
-                  minimum: 0.0
-                  maximum: 0.80
-                  step: 0.05
-                  onMoved: function(v) { root.smoothing = v; root.runCliThrottled(["set", "smoothing", v.toFixed(2)]) }
-                  onReleased: function(v) { root.smoothing = v; root.runCli(["set", "smoothing", v.toFixed(2)]) }
+                ActionButton {
+                  id: movieDetails
+                  text: strings.t("action.movieSettings")
+                  active: root.movieSettings
+                  onClicked: root.movieSettings = !root.movieSettings
                 }
+                Column {
+                  visible: root.movieSettings
+                  width: parent.width
+                  spacing: Style.space(8)
 
-                SliderRow {
-                  label: strings.t("label.vibrance")
-                  valueText: root.movieSat.toFixed(2) + "x"
-                  value: root.movieSat
-                  minimum: 0.8
-                  maximum: 1.8
-                  step: 0.05
-                  onMoved: function(v) { root.movieSat = v; root.runCliThrottled(["set", "movie_sat", v.toFixed(2)]) }
-                  onReleased: function(v) { root.movieSat = v; root.runCli(["set", "movie_sat", v.toFixed(2)]) }
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(4)
+
+                    SmallLabel { text: strings.t("label.monitor") }
+
+                    Row {
+                      id: monRow
+                      width: parent.width
+                      spacing: Style.space(6)
+                      readonly property var monOptions: ["focused"].concat(root.monitors).concat(["all"])
+                      readonly property real cellWidth: (width - spacing * Math.max(0, monOptions.length - 1)) / Math.max(1, monOptions.length)
+
+                      Repeater {
+                        model: monRow.monOptions
+                        ActionButton {
+                          required property string modelData
+                          width: monRow.cellWidth
+                          text: modelData === "focused" ? strings.t("monitor.focused") : (modelData === "all" ? strings.t("monitor.all") : modelData)
+                          fontSize: Style.font.caption
+                          foreground: root.bar.foreground
+                          fontFamily: root.bar.fontFamily
+                          horizontalPadding: Style.space(4)
+                          verticalPadding: Style.space(6)
+                          bordered: true
+                          active: root.monitor === modelData
+                          onClicked: {
+                            root.monitor = modelData
+                            root.runCli(["set", "monitor", modelData])
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(4)
+
+                    SmallLabel { text: strings.t("label.region") }
+
+                    Row {
+                      id: regRow
+                      width: parent.width
+                      spacing: Style.space(6)
+                      readonly property var regions: [
+                        { id: "full",   key: "region.full"   },
+                        { id: "top",    key: "region.top"    },
+                        { id: "center", key: "region.center" }
+                      ]
+                      readonly property real cellWidth: (width - spacing * 2) / 3
+
+                      Repeater {
+                        model: regRow.regions
+                        ActionButton {
+                          required property var modelData
+                          width: regRow.cellWidth
+                          text: strings.t(modelData.key)
+                          fontSize: Style.font.caption
+                          foreground: root.bar.foreground
+                          fontFamily: root.bar.fontFamily
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(6)
+                          bordered: true
+                          active: root.region === modelData.id
+                          onClicked: {
+                            root.region = modelData.id
+                            root.runCli(["set", "region", modelData.id])
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  SliderRow {
+                    label: strings.t("label.smoothing")
+                    valueText: Math.round(root.smoothing * 100) + "%"
+                    value: root.smoothing
+                    minimum: 0.0
+                    maximum: 0.80
+                    step: 0.05
+                    onMoved: function(v) { root.smoothing = v; root.runCliThrottled(["set", "smoothing", v.toFixed(2)]) }
+                    onReleased: function(v) { root.smoothing = v; root.runCli(["set", "smoothing", v.toFixed(2)]) }
+                  }
+
+                  SliderRow {
+                    label: strings.t("label.vibrance")
+                    valueText: root.movieSat.toFixed(2) + "x"
+                    value: root.movieSat
+                    minimum: 0.8
+                    maximum: 1.8
+                    step: 0.05
+                    onMoved: function(v) { root.movieSat = v; root.runCliThrottled(["set", "movie_sat", v.toFixed(2)]) }
+                    onReleased: function(v) { root.movieSat = v; root.runCli(["set", "movie_sat", v.toFixed(2)]) }
+                  }
                 }
               }
 
@@ -1116,6 +1326,39 @@ Panel {
     }
   }
 
+  component ActionButton: Button {
+    focusable: true
+    bordered: true
+    Accessible.role: Accessible.Button
+    Accessible.name: text
+    Accessible.onPressAction: clicked()
+  }
+
+  component FocusOutline: Rectangle {
+    required property bool shown
+    visible: shown
+    anchors.fill: parent
+    anchors.margins: -2
+    color: "transparent"
+    border.color: Commons.Color.accent
+    border.width: 2
+    radius: Style.cornerRadius
+    z: 2
+  }
+
+  component PowerSwitch: ToggleSwitch {
+    activeFocusOnTab: true
+    hasCursor: activeFocus
+    Accessible.role: Accessible.CheckBox
+    Accessible.checkable: true
+    Accessible.checked: checked
+    Accessible.onToggleAction: toggled()
+    Accessible.onPressAction: toggled()
+    Keys.onReturnPressed: toggled()
+    Keys.onEnterPressed: toggled()
+    Keys.onSpacePressed: toggled()
+  }
+
   component SmallLabel: Text {
     textFormat: Text.PlainText
     color: root.bar.foreground
@@ -1171,6 +1414,19 @@ Panel {
 
     PanelSlider {
       width: parent.width
+      id: control
+      activeFocusOnTab: true
+      Accessible.role: Accessible.Slider
+      Accessible.name: sr.label
+      Accessible.description: sr.valueText
+      function adjust(delta) { sr.released(Math.max(minimum, Math.min(maximum, sr.value + delta * step))) }
+      Keys.onLeftPressed: adjust(-1)
+      Keys.onRightPressed: adjust(1)
+      Keys.onDownPressed: adjust(-1)
+      Keys.onUpPressed: adjust(1)
+      Accessible.onIncreaseAction: adjust(1)
+      Accessible.onDecreaseAction: adjust(-1)
+      FocusOutline { shown: control.activeFocus }
       bar: root.bar
       value: sr.value
       minimum: sr.minimum

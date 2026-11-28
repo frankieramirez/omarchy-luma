@@ -70,6 +70,18 @@ pub enum IpcCommand {
         user_code: String,
     },
     QrCancel,
+    PairDevice {
+        id: String,
+        ip: String,
+        profile: DeviceProfile,
+    },
+    SaveScene {
+        name: String,
+    },
+    ApplyScene {
+        name: String,
+    },
+    RetryInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -93,7 +105,6 @@ pub struct DeviceSummary {
 pub struct PendingCloudDevice {
     pub id: String,
     pub name: String,
-    pub local_key: String,
     pub suggested_ip: String,
 }
 
@@ -108,6 +119,12 @@ pub struct DaemonState {
     pub profile: DeviceProfile,
     pub devices: Vec<DeviceSummary>,
     pub connected: bool,
+    #[serde(default)]
+    pub power_pending: bool,
+    #[serde(default)]
+    pub input_error: String,
+    #[serde(default)]
+    pub scenes: Vec<String>,
     pub error: String,
     pub capture_backend: String,
     pub power: bool,
@@ -180,8 +197,15 @@ pub async fn send_ipc(cmd: &IpcCommand) -> Result<DaemonState> {
     let mut buf_reader = BufReader::new(reader);
     let mut resp_line = String::new();
     timeout(Duration::from_secs(5), buf_reader.read_line(&mut resp_line)).await??;
+    let reply: serde_json::Value = serde_json::from_str(resp_line.trim())?;
+    if let Some(message) = reply
+        .get("command_error")
+        .and_then(serde_json::Value::as_str)
+    {
+        anyhow::bail!("{message}");
+    }
     let state: DaemonState =
-        serde_json::from_str(resp_line.trim()).context("invalid JSON response from luma daemon")?;
+        serde_json::from_value(reply).context("invalid JSON response from luma daemon")?;
     Ok(state)
 }
 

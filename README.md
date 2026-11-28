@@ -2,7 +2,7 @@
 
 **Native Rust smart-light ambilight, FFT audio-reactive controller, and Omarchy shell bar plugin** for Tuya / Smart Life / Colorpanda Wi-Fi lights.
 
-Zero Python virtualenvs, zero cloud latency, < 5 MB RAM, and < 1% CPU.
+Pair through the mobile app once. Day-to-day lighting commands go directly to your light over the LAN.
 
 ![Luma Omarchy Bar Widget](preview.png)
 
@@ -82,9 +82,17 @@ systemctl --user enable --now luma.service
 Click the **Luma** bulb icon in your Omarchy bar (or run `luma setup` in a terminal):
 1. In your **Smart Life**, **Tuya Smart**, or **Colorpanda** mobile app, copy your **User Code** (`Me → Settings → Account and Security → User Code`).
 2. Paste it into Luma and scan the generated QR code (`Me → Scan` in the top right of the app).
-3. Luma fetches your device's `local_key`, scans your LAN for its IP, and connects locally over port `6668`.
+3. Choose your light from the discovered devices, select its hardware type, and confirm its LAN address. Luma probes the protocol version before saving. You can pair another light or choose **Finish**. Device keys stay in the daemon and its private configuration file.
 
 > **Router tip:** Some mesh routers/extenders filter broadcast UDP or ARP between 5 GHz and 2.4 GHz clients. If LAN discovery doesn't find your light automatically, Luma lets you enter its local IP (from your router's device list) directly in the panel.
+
+## Using the panel
+
+Tab and Shift+Tab move between controls. Space or Enter activates a switch, swatch, or button. Use the arrow keys on sliders and the hue control. Escape closes the panel. Ctrl+Tab switches to the next bar panel.
+
+Choose **Save scene…** to name the current desk and backlight settings. Select a saved name to restore both zones. Typing an existing name offers **Update**. Scenes and last-used settings belong to the selected device. Movie brightness stays visible, with monitor, region, smoothing, and vibrance under **Movie settings**.
+
+The panel shows **Updating light…** until the device acknowledges the requested switch settings. The first connection starts from the device's reported work mode. On bars that expose a single work mode, Luma establishes the two zone settings before reporting ready. Later selections restore that light's saved settings.
 
 ## External Dependencies
 
@@ -110,7 +118,7 @@ rm -rf ~/.config/luma   # optional: deletes saved device keys and preferences
 luma movie                              # Real-time Wayland screen ambilight
 luma movie -m DP-1 -r top --smoothing 0.25
 luma music --sensitivity 1.2            # PipeWire FFT music reactive
-luma aurora / fire / ocean / prism      # Ambient shaders
+luma aurora --speed 1.2                 # Also available: fire, ocean, prism
 
 # Colors & Desk Lamp
 luma color cyan -b 80                   # Named color, #RRGGBB, or R,G,B
@@ -119,7 +127,10 @@ luma desk off                           # Turn off desk light without stopping b
 luma backlight off                      # Turn off RGB backlight independently
 
 # Master Power & Status
-luma toggle / on / off
+luma toggle                              # Or set master power with luma on or luma off
+luma save-scene Work
+luma apply-scene Work
+luma retry-input                        # Retry the current screen or audio source
 luma status --json
 luma discover                           # Listen for Tuya UDP broadcasts
 ```

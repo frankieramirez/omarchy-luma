@@ -171,11 +171,15 @@ impl SharingClient {
 
         let mut devices = Vec::new();
         for home in homes {
-            let Some(home_id) = home.get("ownerId").and_then(Value::as_str) else {
+            let Some(home_id) = home.get("ownerId").and_then(|v| match v {
+                Value::String(id) => Some(id.clone()),
+                Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            }) else {
                 continue;
             };
             let mut params = BTreeMap::new();
-            params.insert("homeId".to_string(), Value::String(home_id.to_string()));
+            params.insert("homeId".to_string(), Value::String(home_id));
             let devs_val = self
                 .signed_get(tokens, "/v1.0/m/life/ha/home/devices", Some(&params))
                 .await?;

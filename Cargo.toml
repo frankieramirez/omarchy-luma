@@ -2,7 +2,7 @@
 name = "omarchy-luma"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Frankie Ramirez <915310+frankieramirez@users.noreply.github.com>"]
 description = "Native Rust smart-light ambilight, audio-reactive, and Omarchy shell controller for Tuya/Smart Life lights"
 license = "MIT"
@@ -53,7 +53,7 @@ rustfft = "6"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 memmap2 = "0.9"
-rustix = { version = "0.38", features = ["fs"] }
+rustix = { version = "0.38", features = ["fs", "event"] }
 
 [profile.release]
 lto = "thin"

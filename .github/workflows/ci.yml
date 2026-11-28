@@ -18,12 +18,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check packaging lockfile
+        run: cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
   plugin-manifest:
     name: Validate Omarchy Manifest

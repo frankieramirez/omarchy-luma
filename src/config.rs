@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -233,17 +236,36 @@ pub fn save_config(cfg: &AppConfig) -> Result<()> {
     save_toml_atomic(&path, cfg, true)
 }
 
-pub fn load_prefs() -> Prefs {
-    let path = prefs_path();
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| toml::from_str::<Prefs>(&s).ok())
-        .unwrap_or_default()
+/// Settings are keyed by stable Tuya device ID, independent of the display name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreferenceBook {
+    pub devices: BTreeMap<String, Prefs>,
+    #[serde(default)]
+    pub scenes: BTreeMap<String, BTreeMap<String, Prefs>>,
 }
 
-pub fn save_prefs(prefs: &Prefs) -> Result<()> {
-    let path = prefs_path();
-    save_toml_atomic(&path, prefs, false)
+impl PreferenceBook {
+    pub fn load(active: Option<&DeviceConfig>) -> Result<Self> {
+        let path = prefs_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let table: toml::Table = toml::from_str(&raw)?;
+        if table.contains_key("devices") {
+            return Ok(toml::from_str(&raw)?);
+        }
+        let mut book = Self::default();
+        if let Some(dev) = active {
+            book.devices.insert(dev.id.clone(), toml::from_str(&raw)?);
+            book.save()?;
+        }
+        Ok(book)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save_toml_atomic(&prefs_path(), self, false)
+    }
 }
 
 fn save_toml_atomic<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
@@ -252,12 +274,18 @@ fn save_toml_atomic<T: Serialize>(path: &Path, value: &T, private: bool) -> Resu
     }
     let body = toml::to_string_pretty(value)?;
     let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, body)?;
-    #[cfg(unix)]
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(if private { 0o600 } else { 0o644 })
+        .open(&tmp)?;
     if private {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(body.as_bytes())?;
+    drop(file);
     fs::rename(&tmp, path)?;
     Ok(())
 }

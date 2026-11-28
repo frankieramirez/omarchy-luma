@@ -6,8 +6,8 @@ use crate::color::RgbGrid;
 
 /// Fallback Wayland screen capture via `grim -t ppm -s 0.04`.
 pub fn capture_grim(output_name: Option<&str>) -> Result<RgbGrid> {
-    let mut cmd = Command::new("grim");
-    cmd.args(["-t", "ppm", "-s", "0.04"]);
+    let mut cmd = Command::new("timeout");
+    cmd.args(["--kill-after=1s", "2s", "grim", "-t", "ppm", "-s", "0.04"]);
     if let Some(out) = output_name {
         cmd.args(["-o", out]);
     }

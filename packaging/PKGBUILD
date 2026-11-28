@@ -9,36 +9,44 @@ license=('MIT')
 depends=('gcc-libs' 'glibc')
 optdepends=(
   'grim: fallback Wayland screenshot capture if compositor lacks wlr-screencopy'
-  'pipewire-pulse: live desktop audio monitoring for FFT music mode'
+  'libpulse: pactl and parec for music mode'
+  'pipewire-pulse: PulseAudio-compatible capture with PipeWire'
   'hyprland: automatic focused-monitor detection'
 )
 makedepends=('cargo')
+# Cargo enables thin LTO. Keep GCC LTO objects out of ring's native archive.
+options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
+# In the repository, package the same checkout the bar plugin uses. A standalone
+# copy of this PKGBUILD still fetches its versioned release archive.
+if (( ! SOURCEONLY && ! PRINTSRCINFO )) && [[ -f "$startdir/../src/daemon.rs" && -f "$startdir/../manifest.json" ]]; then
+  _checkout="$startdir/.."
+  source=()
+  sha256sums=()
+fi
+
 prepare() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
+  cd "${_checkout:-$srcdir/$pkgname-$pkgver}"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  cd "${_checkout:-$srcdir/$pkgname-$pkgver}"
+  export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --frozen --release
 }
 
 check() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  cd "${_checkout:-$srcdir/$pkgname-$pkgver}"
+  export CARGO_TARGET_DIR="$srcdir/target"
   cargo test --frozen
 }
 
 package() {
-  cd "$pkgname-$pkgver"
-  install -Dm755 "target/release/luma" "$pkgdir/usr/bin/luma"
+  cd "${_checkout:-$srcdir/$pkgname-$pkgver}"
+  install -Dm755 "$srcdir/target/release/luma" "$pkgdir/usr/bin/luma"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
   # Systemd user unit pointing at /usr/bin/luma

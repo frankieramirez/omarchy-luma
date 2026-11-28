@@ -47,11 +47,12 @@ pub enum Commands {
         #[arg(long)]
         ip: String,
         #[arg(long)]
-        local_key: String,
+        local_key: Option<String>,
         #[arg(long)]
         mac: Option<String>,
-        #[arg(long, default_value = "3.3")]
-        version: String,
+        /// Protocol override for offline provisioning. By default, probe the device.
+        #[arg(long)]
+        version: Option<String>,
         #[arg(long, value_enum, default_value_t = CliProfile::DualLightBar)]
         profile: CliProfile,
     },
@@ -66,6 +67,24 @@ pub enum Commands {
         user_code: String,
     },
     QrCancel,
+    /// Confirm a device discovered during QR pairing.
+    PairDevice {
+        id: String,
+        #[arg(long)]
+        ip: String,
+        #[arg(long, value_enum)]
+        profile: CliProfile,
+    },
+    /// Store both zones and their current settings for this light.
+    SaveScene {
+        name: String,
+    },
+    /// Restore a saved scene for this light.
+    ApplyScene {
+        name: String,
+    },
+    /// Retry the current capture or audio input.
+    RetryInput,
 
     /// Control the front white desk light independently.
     Desk {

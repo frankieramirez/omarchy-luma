@@ -18,7 +18,10 @@ struct HyprMonitor {
 
 /// Enumerate connected Wayland monitors (Hyprland `hyprctl monitors -j` when available).
 pub fn list_monitors() -> Vec<(String, bool)> {
-    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
+    let Ok(out) = Command::new("timeout")
+        .args(["-k", "0.2", "0.5", "hyprctl", "monitors", "-j"])
+        .output()
+    else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -47,7 +50,6 @@ pub fn resolve_monitor(monitor_pref: &str, cached_monitors: &[(String, bool)]) -
 /// transparently falling back to `grim` if the compositor doesn't advertise it.
 pub struct ScreenCapturer {
     wayland: Option<wayland::WaylandCapturer>,
-    wayland_failed: bool,
 }
 
 impl Default for ScreenCapturer {
@@ -65,10 +67,7 @@ impl ScreenCapturer {
                 None
             }
         };
-        Self {
-            wayland_failed: wayland.is_none(),
-            wayland,
-        }
+        Self { wayland }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -86,16 +85,9 @@ impl ScreenCapturer {
                 Err(e) => {
                     warn!(error = %e, "Wayland screencopy error; falling back to grim");
                     self.wayland = None;
-                    self.wayland_failed = true;
                 }
             }
-        } else if !self.wayland_failed
-            && let Ok(wl) = wayland::WaylandCapturer::connect()
-        {
-            self.wayland = Some(wl);
-            return self.capture(output_name);
         }
-
         grim::capture_grim(output_name)
     }
 }

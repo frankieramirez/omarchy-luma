@@ -66,7 +66,7 @@ pub fn aes128_ecb_decrypt(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Prot
     if key.len() != 16 {
         return Err(ProtocolError::InvalidKeyLength(key.len()));
     }
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err(ProtocolError::DecryptFailed);
     }
     let mut buf = ciphertext.to_vec();
@@ -348,7 +348,7 @@ fn decode_55aa(
         raw_payload = &raw_payload[15..];
     }
 
-    let mut decrypted = if raw_payload.len() % 16 == 0 {
+    let mut decrypted = if raw_payload.len().is_multiple_of(16) {
         aes128_ecb_decrypt(key, raw_payload).unwrap_or_else(|_| raw_payload.to_vec())
     } else {
         raw_payload.to_vec()

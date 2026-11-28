@@ -1,19 +1,20 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use serde_json::json;
+use tokio::sync::mpsc;
 
+use omarchy_luma::cli::CliProfile;
 use omarchy_luma::cli::{Cli, Commands};
 use omarchy_luma::color::parse_color_spec;
-use omarchy_luma::config::{BacklightMode, DeviceConfig, DeviceProfile, load_config, save_config};
+use omarchy_luma::config::BacklightMode;
 use omarchy_luma::daemon::run_daemon;
 use omarchy_luma::ipc::{DaemonState, IpcCommand, PowerAction, send_ipc};
 use omarchy_luma::tuya::TuyaVersion;
 use omarchy_luma::tuya::client::detect_version;
 use omarchy_luma::tuya::discovery::discover_lan;
-use omarchy_luma::tuya::sharing::SharingClient;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -68,19 +69,47 @@ async fn dispatch_ipc(cmd: Commands) -> Result<DaemonState> {
             version,
             profile,
         } => {
+            let local_key = match local_key {
+                Some(key) => key,
+                None if !io::stdin().is_terminal() => {
+                    let mut key = String::new();
+                    io::stdin().read_line(&mut key)?;
+                    key.trim_end_matches(['\r', '\n']).to_owned()
+                }
+                None => {
+                    anyhow::bail!("Provide the local key on standard input or with --local-key")
+                }
+            };
+            anyhow::ensure!(local_key.len() == 16, "Local key must be exactly 16 bytes");
+            let version = if let Some(value) = version {
+                TuyaVersion::parse(&value).ok_or_else(|| anyhow!("Unsupported protocol version"))?
+            } else {
+                detect_version(&id, &ip, &local_key).await?.0
+            };
             send_ipc(&IpcCommand::AddDevice {
                 id,
                 name,
                 ip,
                 local_key,
                 mac,
-                version: TuyaVersion::parse(&version),
+                version: Some(version),
                 profile: Some(profile.into()),
             })
             .await
         }
         Commands::SelectDevice { id } => send_ipc(&IpcCommand::SelectDevice { id }).await,
         Commands::QrStart { user_code } => send_ipc(&IpcCommand::QrStart { user_code }).await,
+        Commands::PairDevice { id, ip, profile } => {
+            send_ipc(&IpcCommand::PairDevice {
+                id,
+                ip,
+                profile: profile.into(),
+            })
+            .await
+        }
+        Commands::SaveScene { name } => send_ipc(&IpcCommand::SaveScene { name }).await,
+        Commands::ApplyScene { name } => send_ipc(&IpcCommand::ApplyScene { name }).await,
+        Commands::RetryInput => send_ipc(&IpcCommand::RetryInput).await,
         Commands::QrCancel => send_ipc(&IpcCommand::QrCancel).await,
         Commands::Desk {
             state,
@@ -269,6 +298,15 @@ fn print_state(st: &DaemonState, as_json: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string(st)?);
     } else {
+        if st.power_pending {
+            println!("Updating light — requested settings follow");
+        }
+        if !st.error.is_empty() {
+            println!("{}", st.error);
+        }
+        if !st.input_error.is_empty() {
+            println!("{}", st.input_error);
+        }
         let desk = if st.desk_on { "ON" } else { "OFF" };
         let back = if st.back_on {
             format!("ON ({})", st.mode.as_str())
@@ -296,76 +334,116 @@ async fn run_setup_wizard(user_code_arg: Option<String>) -> Result<()> {
         input.trim().to_string()
     };
 
-    let client = SharingClient::new()?;
-    let session = client.start_qr_login(&user_code).await?;
-    let qr_text = SharingClient::render_qr_terminal(&session.qr_uri)?;
-    println!("\nScan this QR code in your app (Me -> Scan icon in top right):\n");
-    println!("{qr_text}");
-    println!("Waiting for confirmation in app...");
-
-    let mut tokens = None;
-    for _ in 0..90 {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if let Some(t) = client.poll_qr_login(&session).await? {
-            tokens = Some(t);
-            break;
+    send_ipc(&IpcCommand::QrStart { user_code }).await?;
+    // stdin can block indefinitely at a prompt. A detached reader lets Ctrl+C
+    // release the daemon's pairing session immediately, even mid-selection.
+    let (lines, mut input) = mpsc::channel(1);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if lines.blocking_send(line).is_err() {
+                break;
+            }
         }
-    }
-    let tokens = tokens.ok_or_else(|| anyhow!("timed out waiting for QR confirmation"))?;
+    });
+    let result = tokio::select! {
+        result = interact_with_pairing(&mut input) => result,
+        result = tokio::signal::ctrl_c() => result.map_err(anyhow::Error::from),
+    };
+    // Release the QR session and any remaining device keys on exit.
+    send_ipc(&IpcCommand::QrCancel).await?;
+    result
+}
 
-    println!("Authenticated! Fetching devices & scanning LAN...");
-    let cloud_devs = client.fetch_devices(&tokens).await?;
-    if cloud_devs.is_empty() {
-        return Err(anyhow!("no Tuya devices found in your account"));
-    }
-    let lan_devs = discover_lan(Duration::from_secs(5)).await;
+async fn prompt(input: &mut mpsc::Receiver<io::Result<String>>, message: &str) -> Result<String> {
+    print!("{message} ");
+    io::stdout().flush()?;
+    Ok(input
+        .recv()
+        .await
+        .transpose()?
+        .unwrap_or_default()
+        .trim()
+        .to_owned())
+}
 
-    let mut cfg = load_config().unwrap_or_default();
-    for cd in cloud_devs {
-        let ip = if let Some(lan) = lan_devs.iter().find(|l| l.id == cd.id) {
-            println!("  Found '{}' ({}) on LAN at {}", cd.name, cd.id, lan.ip);
-            lan.ip.clone()
-        } else {
-            print!(
-                "  Found '{}' ({}) — enter its local LAN IP (or leave blank to skip): ",
-                cd.name, cd.id
-            );
-            io::stdout().flush()?;
-            let mut ip_in = String::new();
-            io::stdin().read_line(&mut ip_in)?;
-            let ip_in = ip_in.trim().to_string();
-            if ip_in.is_empty() {
-                continue;
+async fn interact_with_pairing(input: &mut mpsc::Receiver<io::Result<String>>) -> Result<()> {
+    let mut displayed_qr = false;
+    let mut last_message = String::new();
+    loop {
+        let state = send_ipc(&IpcCommand::Status).await?;
+        if state.setup_message != last_message {
+            println!("{}", state.setup_message);
+            last_message = state.setup_message.clone();
+        }
+        match state.setup_state.as_str() {
+            "waiting_scan" if !displayed_qr => {
+                let qr = image::open(&state.qr_path)?.into_luma8();
+                // The pairing PNG uses 8-pixel modules. Draw dark ink on a light background.
+                for y in (0..qr.height()).step_by(8) {
+                    for x in (0..qr.width()).step_by(8) {
+                        print!(
+                            "{}",
+                            if qr.get_pixel(x, y)[0] < 128 {
+                                "\x1b[40m  "
+                            } else {
+                                "\x1b[47m  "
+                            }
+                        );
+                    }
+                    println!("\x1b[0m");
+                }
+                displayed_qr = true;
             }
-            ip_in
-        };
-
-        let ver = match detect_version(&cd.id, &ip, &cd.local_key).await {
-            Ok((v, _)) => {
-                println!("    Connected via Tuya v{}!", v.as_str());
-                v
+            "choose_device" => {
+                for (i, d) in state.pending_devices.iter().enumerate() {
+                    println!("{}  {}  {}", i + 1, d.name, d.suggested_ip);
+                }
+                let choice = prompt(input, "Light number (Enter to finish):").await?;
+                if choice.is_empty() {
+                    return Ok(());
+                }
+                let Some(d) = choice
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| state.pending_devices.get(n))
+                else {
+                    continue;
+                };
+                let address =
+                    prompt(input, &format!("Local IPv4 address [{}]:", d.suggested_ip)).await?;
+                let ip = if address.is_empty() {
+                    d.suggested_ip.clone()
+                } else {
+                    address
+                };
+                if ip.parse::<std::net::Ipv4Addr>().is_err() {
+                    println!("Enter a valid IPv4 address.");
+                    continue;
+                }
+                let profile = match prompt(
+                    input,
+                    "Type: 1 Desk + backlight, 2 RGBCW bulb, 3 RGB strip:",
+                )
+                .await?
+                .as_str()
+                {
+                    "1" => CliProfile::DualLightBar,
+                    "2" => CliProfile::RgbcwBulb,
+                    "3" => CliProfile::RgbStrip,
+                    _ => continue,
+                };
+                send_ipc(&IpcCommand::PairDevice {
+                    id: d.id.clone(),
+                    ip,
+                    profile: profile.into(),
+                })
+                .await?;
             }
-            Err(e) => {
-                println!("    Warning: could not connect yet ({e}); defaulting to v3.3");
-                TuyaVersion::V33
-            }
-        };
-
-        cfg.upsert_device(DeviceConfig {
-            id: cd.id,
-            name: cd.name,
-            ip,
-            mac: None,
-            local_key: cd.local_key,
-            version: ver,
-            profile: DeviceProfile::DualLightBar,
-        });
+            "done" => return Ok(()),
+            "error" | "idle" => anyhow::bail!("Pairing ended. {}", state.setup_message),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-
-    save_config(&cfg)?;
-    println!(
-        "Saved configuration to {}",
-        omarchy_luma::config::config_path().display()
-    );
-    Ok(())
 }

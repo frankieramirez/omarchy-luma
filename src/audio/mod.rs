@@ -167,6 +167,7 @@ impl AudioMonitorStream {
     pub async fn start() -> Result<Self> {
         let sink_out = Command::new("pactl")
             .arg("get-default-sink")
+            .kill_on_drop(true)
             .output()
             .await
             .context("failed to query default PipeWire/PulseAudio sink via pactl")?;

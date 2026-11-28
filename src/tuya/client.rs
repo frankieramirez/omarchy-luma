@@ -28,6 +28,7 @@ pub struct TuyaClient {
     stream: Option<TcpStream>,
     read_buf: Vec<u8>,
     seqno: u32,
+    stream_replies_pending: bool,
 }
 
 impl TuyaClient {
@@ -55,6 +56,7 @@ impl TuyaClient {
             stream: None,
             read_buf: Vec::with_capacity(4096),
             seqno: 1,
+            stream_replies_pending: false,
         })
     }
 
@@ -69,6 +71,7 @@ impl TuyaClient {
     pub fn disconnect(&mut self) {
         self.stream = None;
         self.read_buf.clear();
+        self.stream_replies_pending = false;
         self.session_key = self.local_key;
     }
 
@@ -186,7 +189,8 @@ impl TuyaClient {
     async fn read_frame_matching(&mut self, expected_cmd: u32) -> Result<DecodedFrame> {
         for _ in 0..8 {
             let f = self.read_next_frame().await?;
-            if f.cmd == expected_cmd || !f.payload.is_empty() {
+            let status = matches!(expected_cmd, CMD_DP_QUERY | CMD_DP_QUERY_NEW);
+            if (f.cmd == expected_cmd || (status && f.cmd == 8)) && !f.payload.is_empty() {
                 return Ok(f);
             }
         }
@@ -215,26 +219,43 @@ impl TuyaClient {
         self.write_raw_frame(cmd, &bytes, false).await?;
 
         let frame = self.read_frame_matching(cmd).await?;
-        let parsed: Value = serde_json::from_slice(&frame.payload).with_context(|| {
-            format!(
-                "invalid status JSON: {:?}",
-                String::from_utf8_lossy(&frame.payload)
-            )
-        })?;
-        let dps_obj = parsed
-            .get("dps")
-            .and_then(Value::as_object)
-            .ok_or_else(|| anyhow!("status response missing 'dps': {parsed}"))?;
-        Ok(dps_obj
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect())
+        anyhow::ensure!(
+            frame.retcode == 0,
+            "device rejected status ({})",
+            frame.retcode
+        );
+        status_dps(&frame.payload)
+    }
+
+    // Animated effects can run for hours. Consume replies without waiting, so
+    // a lamp that acknowledges every color does not fill its TCP send buffer.
+    fn drain_stream_replies(&mut self) -> Result<()> {
+        let stream = self.stream.as_ref().context("not connected")?;
+        let mut buf = [0; 4096];
+        for _ in 0..4 {
+            match stream.try_read(&mut buf) {
+                Ok(0) => anyhow::bail!("peer closed connection"),
+                Ok(n) => self.read_buf.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+            while decode_next_frame(&mut self.read_buf, self.version, &self.session_key)?.is_some()
+            {
+            }
+        }
+        Ok(())
     }
 
     /// Send one or more DP updates. If `nowait` is true, fires without awaiting reply for low-latency streaming.
     pub async fn set_dps(&mut self, dps: &DpsMap, nowait: bool) -> Result<()> {
-        if !self.is_connected() {
+        // A 3.5 lamp uses its own counter. Start a clean session before
+        // requesting an acknowledgement after fire-and-forget animation.
+        if !self.is_connected()
+            || (!nowait && self.version == TuyaVersion::V35 && self.stream_replies_pending)
+        {
             self.connect().await?;
+        } else if self.stream_replies_pending {
+            self.drain_stream_replies()?;
         }
         let now = unix_secs();
         let (cmd, body) = match self.version {
@@ -259,11 +280,40 @@ impl TuyaClient {
         let bytes = serde_json::to_vec(&body)?;
         self.write_raw_frame(cmd, &bytes, true).await?;
 
+        self.stream_replies_pending = nowait;
         if !nowait {
-            let _ = self.read_next_frame().await?;
+            // A streaming session may have many older acknowledgements in flight.
+            let expected_seq = self.seqno.wrapping_sub(1);
+            timeout(IO_TIMEOUT, async {
+                loop {
+                    let reply = self.read_next_frame().await?;
+                    if reply.cmd == cmd
+                        && (self.version == TuyaVersion::V35 || reply.seqno == expected_seq)
+                    {
+                        anyhow::ensure!(
+                            reply.retcode == 0,
+                            "device rejected control ({})",
+                            reply.retcode
+                        );
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("control acknowledgement timeout")??;
         }
         Ok(())
     }
+}
+
+fn status_dps(payload: &[u8]) -> Result<DpsMap> {
+    let parsed: Value = serde_json::from_slice(payload).context("invalid status JSON")?;
+    let obj = parsed
+        .get("dps")
+        .or_else(|| parsed.pointer("/data/dps"))
+        .and_then(Value::as_object)
+        .context("status response missing DPS")?;
+    Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
 /// Probe protocol versions (3.3, 3.4, 3.5) and return the first working `(TuyaVersion, DpsMap)`.
@@ -290,4 +340,20 @@ fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_supports_both_envelopes_and_rejects_missing_dps() {
+        let direct = status_dps(br#"{"dps":{"20":false}}"#).unwrap();
+        assert_eq!(direct["20"], false);
+        assert_eq!(
+            status_dps(br#"{"data":{"dps":{"20":false}}}"#).unwrap(),
+            direct
+        );
+        assert!(status_dps(br#"{"data":{}}"#).is_err());
+    }
 }
