@@ -19,7 +19,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check packaging lockfile
-        run: cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+        run: |
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy

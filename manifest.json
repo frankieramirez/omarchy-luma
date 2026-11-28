@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.frankieramirez.luma",
   "name": "Luma",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "Frankie Ramirez",
   "license": "MIT",
   "description": "Native Rust smart-light controller for Omarchy: Wayland Movie Ambilight, PipeWire FFT Music Sync, ambient effects, independent Desk Light & RGB Backlight, and in-panel Tuya QR pairing.",

@@ -1,6 +1,6 @@
 # Maintainer: Frankie Ramirez <915310+frankieramirez@users.noreply.github.com>
 pkgname=omarchy-luma
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Native Rust smart-light ambilight, FFT music sync, and Omarchy shell controller for Tuya/Smart Life lights"
 arch=('x86_64' 'aarch64')
