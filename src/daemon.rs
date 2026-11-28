@@ -893,7 +893,11 @@ fn pair_candidate(
     Ok(snapshot)
 }
 
+// The lamp closes a quiet LAN session after about 30 seconds.
+const IDLE_STATUS_INTERVAL: Duration = Duration::from_secs(8);
+
 struct HardwareDriver {
+    last_io: Instant,
     client: TuyaClient,
     profile: DeviceProfile,
     last_sent_hsv: Option<Hsv>,
@@ -905,6 +909,7 @@ impl HardwareDriver {
         let observed = client.status().await?;
         Ok((
             Self {
+                last_io: Instant::now(),
                 client,
                 profile: dev.profile,
                 last_sent_hsv: None,
@@ -914,7 +919,23 @@ impl HardwareDriver {
     }
 
     async fn write(&mut self, entries: &[(&str, Value)]) -> Result<()> {
-        self.client.set_dps(&dps_from(entries), false).await
+        self.client.set_dps(&dps_from(entries), false).await?;
+        self.last_io = Instant::now();
+        Ok(())
+    }
+
+    fn time_until_status(&self) -> Duration {
+        IDLE_STATUS_INTERVAL.saturating_sub(self.last_io.elapsed())
+    }
+
+    async fn check_idle_session(&mut self) -> Result<()> {
+        if self.time_until_status().is_zero() {
+            tokio::time::timeout(Duration::from_secs(2), self.client.status())
+                .await
+                .map_err(|_| anyhow!("Idle lamp status timed out"))??;
+            self.last_io = Instant::now();
+        }
+        Ok(())
     }
 
     async fn sync_switches(
@@ -991,6 +1012,7 @@ impl HardwareDriver {
             }
         };
         self.client.set_dps(&dps, true).await?;
+        self.last_io = Instant::now();
         self.last_sent_hsv = Some(hsv);
         Ok(())
     }
@@ -1111,12 +1133,12 @@ async fn control_loop(
                     s.adopt_device_state = false;
                 }
             }
+            let hw = hardware.as_mut().expect("connected");
             if connecting || desk_dirty || back_dirty {
-                hardware
-                    .as_mut()
-                    .expect("connected")
-                    .sync_switches(&prefs, desk_dirty || connecting, back_dirty || connecting)
+                hw.sync_switches(&prefs, desk_dirty || connecting, back_dirty || connecting)
                     .await?;
+            } else {
+                hw.check_idle_session().await?;
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -1165,7 +1187,7 @@ async fn control_loop(
         last_tick = now;
         let (hsv, wait) = match mode {
             None | Some(BacklightMode::Color) => {
-                wake.notified().await;
+                pause(&wake, hw.time_until_status()).await;
                 continue;
             }
             Some(BacklightMode::Movie) => {

@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ struct Lamp {
     ip: Ipv4Addr,
     levels: Arc<Mutex<Levels>>,
     reject: Arc<AtomicBool>,
+    requests: mpsc::Receiver<(u16, u32)>,
+    offline: Arc<AtomicBool>,
 }
 
 impl Lamp {
@@ -35,26 +37,48 @@ impl Lamp {
         .unwrap();
         let levels = Arc::new(Mutex::new(levels));
         let reject = Arc::new(AtomicBool::new(false));
+        let offline = Arc::new(AtomicBool::new(false));
+        let offline_flag = offline.clone();
+        let (events, requests) = mpsc::channel();
         let rejection = reject.clone();
         let device = levels.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let device = device.clone();
                 let rejection = rejection.clone();
-                thread::spawn(move || serve_lamp(stream, &device, &rejection));
+                let events = events.clone();
+                let offline = offline_flag.clone();
+                thread::spawn(move || serve_lamp(stream, &device, &rejection, &events, &offline));
             }
         });
-        Self { ip, levels, reject }
+        Self {
+            ip,
+            levels,
+            reject,
+            requests,
+            offline,
+        }
     }
 }
 
-fn serve_lamp(mut stream: TcpStream, levels: &Mutex<Levels>, reject: &AtomicBool) {
+fn serve_lamp(
+    mut stream: TcpStream,
+    levels: &Mutex<Levels>,
+    reject: &AtomicBool,
+    events: &mpsc::Sender<(u16, u32)>,
+    offline: &AtomicBool,
+) {
+    let port = stream.peer_addr().unwrap().port();
     let mut header = [0; 16];
     while stream.read_exact(&mut header).is_ok() {
         let cmd = u32::from_be_bytes(header[8..12].try_into().unwrap());
         let length = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
         let mut body = vec![0; length];
         if stream.read_exact(&mut body).is_err() {
+            return;
+        }
+        let _ = events.send((port, cmd));
+        if offline.load(Ordering::Relaxed) {
             return;
         }
         let rejected = cmd == 7 && reject.load(Ordering::Relaxed);
@@ -342,4 +366,84 @@ fn rejected_controls_stay_pending_and_single_zone_profiles_match_the_lamp() {
     sandbox.run(&["reconnect"]);
     assert_eq!(sandbox.settled()["power"], false);
     assert_eq!(lamp.levels.lock().unwrap()["20"], false);
+}
+
+#[test]
+fn idle_lamp_is_polled_without_writes_and_recovers_after_disconnect() {
+    let lamp = Lamp::new(false);
+    let mut sandbox = Sandbox::new();
+    sandbox.stub("hyprctl", "echo '[]'");
+    sandbox.start();
+    sandbox.run(&[
+        "add-device",
+        "--id",
+        "idle",
+        "--name",
+        "idle",
+        "--ip",
+        &lamp.ip.to_string(),
+        "--local-key",
+        "test-key-fixture",
+    ]);
+    assert_eq!(sandbox.settled()["power"], false);
+    let (port, last_cmd) = lamp.requests.try_iter().last().unwrap();
+    assert_eq!(last_cmd, 7);
+    // No power command or input activity is needed to keep this session live.
+    assert_eq!(
+        lamp.requests.recv_timeout(Duration::from_secs(12)).unwrap(),
+        (port, 10)
+    );
+    assert_eq!(lamp.levels.lock().unwrap()["20"], false);
+
+    lamp.offline.store(true, Ordering::Relaxed);
+    assert_eq!(
+        lamp.requests.recv_timeout(Duration::from_secs(12)).unwrap(),
+        (port, 10)
+    );
+    eventually(|| {
+        sandbox.state()["connected"] == false && sandbox.state()["power_pending"] == true
+    });
+    lamp.offline.store(false, Ordering::Relaxed);
+    assert_eq!(sandbox.settled()["power"], false);
+    let (new_port, cmd) = lamp.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_ne!(new_port, port);
+    assert_eq!(cmd, 10);
+    assert_eq!(lamp.levels.lock().unwrap()["20"], false);
+}
+
+#[test]
+fn steady_movie_input_keeps_its_stream_connection() {
+    let lamp = Lamp::new(false);
+    let mut sandbox = Sandbox::new();
+    sandbox.stub("hyprctl", "echo '[]'");
+    sandbox.stub("grim", r"printf 'P6\n1 1\n255\nabc'");
+    sandbox.start();
+    sandbox.run(&[
+        "add-device",
+        "--id",
+        "movie",
+        "--name",
+        "movie",
+        "--ip",
+        &lamp.ip.to_string(),
+        "--local-key",
+        "test-key-fixture",
+    ]);
+    sandbox.settled();
+    sandbox.run(&["movie"]);
+    eventually(|| lamp.levels.lock().unwrap().contains_key("28"));
+    let (port, _) = lamp.requests.try_iter().last().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(14);
+    loop {
+        let (peer, cmd) = lamp
+            .requests
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        assert_eq!(peer, port);
+        if cmd == 10 {
+            break;
+        }
+    }
+    assert_eq!(sandbox.state()["back_on"], true);
+    assert_eq!(sandbox.state()["input_error"], "");
 }

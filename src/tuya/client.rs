@@ -201,6 +201,8 @@ impl TuyaClient {
     pub async fn status(&mut self) -> Result<DpsMap> {
         if !self.is_connected() {
             self.connect().await?;
+        } else if self.stream_replies_pending {
+            self.drain_stream_replies()?;
         }
         let now = unix_secs();
         let (cmd, payload) = match self.version {
