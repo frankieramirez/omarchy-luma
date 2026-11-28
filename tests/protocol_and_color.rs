@@ -42,8 +42,8 @@ fn tuya_v33_frame_roundtrip_and_crc_tamper() {
     assert_eq!(frame.seqno, 7);
     assert_eq!(frame.cmd, CMD_CONTROL);
     assert_eq!(frame.payload, payload);
-    assert!(reply.is_empty());
-    assert!(!enc.is_empty());
+    assert_eq!(reply, [] as [u8; 0]);
+    assert_ne!(enc, [] as [u8; 0]);
 }
 
 #[test]

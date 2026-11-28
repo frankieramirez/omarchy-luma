@@ -41,31 +41,40 @@ flowchart LR
 
 ## Quick Install (Omarchy)
 
-### 1. Install the `luma` binary & background service
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/frankieramirez/omarchy-luma/main/packaging/install.sh | bash
-```
-
-Or build from source:
-
-```bash
-git clone https://github.com/frankieramirez/omarchy-luma.git
-cd omarchy-luma
-./packaging/install.sh
-```
-
-Or install via Arch `PKGBUILD`:
-
-```bash
-cd packaging && makepkg -si
-systemctl --user enable --now luma.service
-```
-
-### 2. Add the Omarchy bar widget
+### 1. Add the Omarchy bar widget
 
 ```bash
 omarchy plugin add https://github.com/frankieramirez/omarchy-luma.git --enable
+```
+
+### 2. Install the `luma` binary & background daemon
+
+**Option A — Prebuilt GitHub Release binary (with SHA-256 verification, no Rust required):**
+
+```bash
+# Download the latest release tarball and checksums from:
+# https://github.com/frankieramirez/omarchy-luma/releases/latest
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf luma-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 luma ~/.local/bin/luma
+install -Dm644 ~/.config/omarchy/plugins/io.github.frankieramirez.luma/packaging/luma.service ~/.config/systemd/user/luma.service
+systemctl --user daemon-reload
+systemctl --user enable --now luma.service
+```
+
+**Option B — Build from source (uses the cloned plugin checkout):**
+
+```bash
+cd ~/.config/omarchy/plugins/io.github.frankieramirez.luma
+./packaging/install.sh
+```
+
+**Option C — Arch `PKGBUILD`:**
+
+```bash
+cd ~/.config/omarchy/plugins/io.github.frankieramirez.luma/packaging
+makepkg -si
+systemctl --user enable --now luma.service
 ```
 
 ### 3. Pair your light (no Tuya Developer account needed)
@@ -76,6 +85,23 @@ Click the **Luma** bulb icon in your Omarchy bar (or run `luma setup` in a termi
 3. Luma fetches your device's `local_key`, scans your LAN for its IP, and connects locally over port `6668`.
 
 > **Router tip:** Some mesh routers/extenders filter broadcast UDP or ARP between 5 GHz and 2.4 GHz clients. If LAN discovery doesn't find your light automatically, Luma lets you enter its local IP (from your router's device list) directly in the panel.
+
+## External Dependencies
+
+- **Required:** `luma` binary (built from this repo or downloaded from GitHub Releases) running under `luma.service` (no `sudo` or `pkexec` is required).
+- **Optional (already included in Omarchy):**
+  - `hyprland` (`hyprctl`) for automatic focused-monitor detection
+  - `grim` as a fallback screen-capture backend if the Wayland compositor does not expose `zwlr_screencopy_manager_v1`
+  - `pipewire-pulse` (`pactl`, `parec`) for live desktop audio capture in FFT Music mode
+
+## Removal / Uninstall
+
+```bash
+omarchy plugin remove io.github.frankieramirez.luma
+systemctl --user disable --now luma.service
+rm -f ~/.local/bin/luma ~/.config/systemd/user/luma.service
+rm -rf ~/.config/luma   # optional: deletes saved device keys and preferences
+```
 
 ## CLI Usage
 
